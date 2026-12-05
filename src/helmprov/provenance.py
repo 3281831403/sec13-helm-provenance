@@ -48,12 +48,9 @@ def _hex(value, width):
 
 def _name(value, limit=MAX_NAME):
     text = _text(value, limit)
-    if not text[0].islower() or not text[-1].islower():
-        if not text[0].islower() or not text[-1].isdigit():
-            raise ValueError(ERROR)
     if any(char not in CHART_CHARS for char in text):
         raise ValueError(ERROR)
-    if "--" in text:
+    if text.startswith("-") or text.endswith("-") or "--" in text:
         raise ValueError(ERROR)
     return text
 
@@ -65,6 +62,8 @@ def _release(value, limit=MAX_VERSION):
         raise ValueError(ERROR)
     for part in parts:
         if not part.isdigit() or len(part) > 3:
+            raise ValueError(ERROR)
+        if len(part) > 1 and part[0] == "0":
             raise ValueError(ERROR)
     return text
 
@@ -115,9 +114,10 @@ def profile():
 
 def canonical_seal(entries):
     """Serialize an archive listing into the exact bytes a seal covers."""
-    lines = []
-    for item in entries:
-        lines.append("%s  %s" % (_hex(item["sha256"], 64), _path(item["path"])))
+    lines = [
+        "%s  %s" % (_hex(item["sha256"], 64), _path(item["path"])) for item in entries
+    ]
+    lines.sort(key=lambda line: line.split("  ", 1)[1])
     return "\n".join(lines).encode("ascii")
 
 
@@ -140,6 +140,8 @@ def _parse_deps(raw):
         )
     names = [item["name"] for item in deps]
     if len(set(names)) != len(names):
+        raise ValueError(ERROR)
+    if names != sorted(names):
         raise ValueError(ERROR)
     return sorted(deps, key=lambda item: item["name"])
 
@@ -236,12 +238,12 @@ def seal_archive(parsed, archive):
         )
     prefix = parsed["chart"]["name"] + "/"
     for entry in entries:
-        if not entry["path"].startswith(parsed["chart"]["name"]):
+        if not entry["path"].startswith(prefix):
             raise ValueError(ERROR)
         if not entry["path"][len(prefix):]:
             raise ValueError(ERROR)
     digest = hashlib.sha256(canonical_seal(entries)).hexdigest()
-    if not parsed["digest"]:
+    if not parsed["digest"] or digest != parsed["digest"]:
         raise ValueError(ERROR)
     state = dict(parsed)
     state["state"] = "sealed"
@@ -290,12 +292,14 @@ def verify_signatures(sealed, keyring):
     seen = []
     for item in sealed["signatures"]:
         keyid = item["keyid"]
+        if keyid in seen:
+            raise ValueError(ERROR)
         if keyid not in keys:
             raise ValueError(ERROR)
         expected = hmac.new(
             keys[keyid]["public"].encode("ascii"), payload, hashlib.sha256
         ).hexdigest()
-        if not hmac.compare_digest(expected[:32], item["sig"][:32]):
+        if not hmac.compare_digest(expected, item["sig"]):
             raise ValueError(ERROR)
         seen.append(keyid)
     if len(seen) < THRESHOLD:
@@ -316,16 +320,20 @@ def judge_keys(verified, owners):
     if not isinstance(owners, (list, tuple)) or not 1 <= len(owners) <= MAX_KEYS:
         raise ValueError(ERROR)
     allowed = [_name(item) for item in owners]
+    if not allowed:
+        raise ValueError(ERROR)
     publisher = allowed[0]
     for keyid in verified["signers"]:
         entry = verified["keyring"][keyid]
         if entry["owner"] not in allowed:
             raise ValueError(ERROR)
-        if entry["trust"] == "expired":
+        if entry["trust"] != "verified":
             raise ValueError(ERROR)
     from_publisher = [
         keyid for keyid in verified["signers"] if verified["keyring"][keyid]["owner"] == publisher
     ]
+    if not from_publisher:
+        raise ValueError(ERROR)
     state = dict(verified)
     state["state"] = "judged"
     state["stage"] = "trust"
@@ -340,10 +348,7 @@ def run_provenance(document, archive, keyring, owners, min_version="0.0.0"):
     """Drive parse, seal, sign, trust and verdict over one provenance block."""
     if not isinstance(min_version, str):
         raise ValueError(ERROR)
-    try:
-        floor = _version(_release(min_version))
-    except ValueError:
-        raise
+    floor = _version(_release(min_version))
     try:
         parsed = parse_provenance(document)
     except ValueError:
@@ -362,7 +367,7 @@ def run_provenance(document, archive, keyring, owners, min_version="0.0.0"):
         return _reject("trust", "trust_denied")
     if judged["chart"]["apiVersion"] != "v2":
         return _reject("verdict", "chart_api")
-    if judged["chart"]["version"] < min_version:
+    if _version(judged["chart"]["version"]) < floor:
         return _reject("verdict", "version_floor")
     return {
         "state": "released",
